@@ -1,0 +1,11 @@
+# Stages 1 and 3 (retrieval, reranking, caching) -- CPU only.
+numpy>=1.26
+sentence-transformers>=3.0
+torch>=2.2
+transformers>=4.40
+
+# Stage 2 (answer accuracy) only.
+anthropic>=1.0
+
+# Tests.
+pytest>=8.0

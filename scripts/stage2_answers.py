@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Stage 2: does a cheaper context still answer the question correctly?
+
+Stages 1 and 3 measure retrieval and caching without a model. This stage is
+the one that costs money, so it is kept small and deliberately shaped:
+
+* Correctness is graded against SciFact's own SUPPORT / CONTRADICT labels, not
+  by a model judge. The approved design called for an LLM judge validated
+  against hand labels; the dataset turned out to carry the labels already, so
+  the judge was dropped. Objective ground truth beats a validated judge, and it
+  removes the judge's own error from every number below.
+* Only a handful of arms from stage 1 are run, chosen to span the range rather
+  than to flatter it, and each arm sees an identical token budget.
+* Arms are compared with a paired exact McNemar test over the same claims.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from context_budget import corpus  # noqa: E402
+from context_budget.metrics import bootstrap_ci, mcnemar  # noqa: E402
+
+MODEL = "claude-haiku-5-5"
+BUDGET = 2048
+LABELS = ["SUPPORT", "CONTRADICT", "NOT_ENOUGH_INFO"]
+
+SYSTEM = (
+    "You decide whether a scientific claim is supported by the passages given.\n"
+    "Answer SUPPORT if the passages state or clearly imply the claim is true, "
+    "CONTRADICT if they state or clearly imply it is false, and "
+    "NOT_ENOUGH_INFO if the passages do not settle it.\n"
+    "Judge only from the passages. Do not use outside knowledge."
+)
+
+SCHEMA = {
+    "type": "json_schema",
+    "schema": {
+        "type": "object",
+        "properties": {
+            "label": {"type": "string", "enum": LABELS},
+            "cited_passage": {"type": "integer",
+                              "description": "1-based index of the passage that decided it, or 0 for none"},
+        },
+        "required": ["label", "cited_passage"],
+        "additionalProperties": False,
+    },
+}
+
+
+def gold_labels() -> dict[str, str]:
+    """SciFact stores the verdict per supporting document in query metadata."""
+    out: dict[str, str] = {}
+    with (corpus.DATA / "queries.jsonl").open() as fh:
+        for line in fh:
+            d = json.loads(line)
+            labels = {e["label"] for ev in (d.get("metadata") or {}).values()
+                      for e in ev}
+            if labels == {"SUPPORT"}:
+                out[d["_id"]] = "SUPPORT"
+            elif labels == {"CONTRADICT"}:
+                out[d["_id"]] = "CONTRADICT"
+            elif not labels:
+                out[d["_id"]] = "NOT_ENOUGH_INFO"
+    return out
+
+
+def assemble(chunks, chunk_text, budget):
+    used, passages = 0, []
+    for cid, _doc, n in chunks:
+        if used + n > budget:
+            continue
+        used += n
+        passages.append((cid, chunk_text[cid]))
+    return passages, used
+
+
+def pick_arms(report) -> list[tuple[int, str, bool]]:
+    """Span the measured range: best, worst, and the rerank contrast."""
+    rows = sorted(report["fixed_k"], key=lambda r: -r["recall@5"])
+    chosen = [rows[0], rows[-1]]
+    mid = [r for r in rows if r["width"] == 256]
+    for r in mid:
+        if len(chosen) < 6 and r not in chosen:
+            chosen.append(r)
+    return [(r["width"], r["mode"], r["rerank"]) for r in chosen[:6]]
+
+
+def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool):
+    payload = json.loads(stage1.read_text())
+    report = json.loads(report_path.read_text())
+    gold = gold_labels()
+
+    by_cell = defaultdict(dict)
+    for r in payload["rows"]:
+        by_cell[(r["width"], r["mode"])][r["query_id"]] = r
+
+    arms = pick_arms(report)
+    queries = {q.query_id: q for q in corpus.load_split("test")[1]}
+    qids = [q for q in sorted(queries, key=int) if q in gold][:limit]
+    print(f"{len(arms)} arms x {len(qids)} claims = {len(arms)*len(qids)} calls "
+          f"at a {BUDGET}-token context budget")
+    for w, m, rr in arms:
+        print(f"   width {w:>4}  {m:<7} rerank {'on' if rr else 'off'}")
+    if dry_run:
+        print(f"\ndry run: nothing sent. Estimated input "
+              f"~{len(arms)*len(qids)*(BUDGET+200)/1e6:.2f}M tokens on {MODEL}.")
+        return 0
+
+    from anthropic import Anthropic
+
+    # Chunk text is rebuilt rather than stored: stage 1 keeps ids and token
+    # counts only, so the artifact stays small enough to commit.
+    from context_budget import chunking
+    docs = corpus.load_docs()
+    text_by_width = {}
+    for width in {w for w, _m, _rr in arms}:
+        text_by_width[width] = {c.chunk_id: c.text
+                                for c in chunking.build_index_units(docs, width)}
+
+    client = Anthropic()
+    results = defaultdict(dict)
+    for width, mode, rerank in arms:
+        key = f"{width}/{mode}/{'rr' if rerank else 'base'}"
+        chunk_text = text_by_width[width]
+        for qid in qids:
+            row = by_cell[(width, mode)][qid]
+            passages, used = assemble(row["rerank_on" if rerank else "rerank_off"],
+                                      chunk_text, BUDGET)
+            body = "\n\n".join(f"[{i+1}] {t}" for i, (_c, t) in enumerate(passages))
+            msg = client.messages.create(
+                model=MODEL, max_tokens=256,
+                system=SYSTEM,
+                output_config={"format": SCHEMA, "effort": "low"},
+                messages=[{"role": "user",
+                           "content": f"Passages:\n{body}\n\nClaim: {queries[qid].text}"}],
+            )
+            parsed = json.loads("".join(b.text for b in msg.content if b.type == "text"))
+            results[key][qid] = {
+                "predicted": parsed["label"], "gold": gold[qid],
+                "correct": parsed["label"] == gold[qid],
+                "context_tokens": used,
+                "input_tokens": msg.usage.input_tokens,
+                "output_tokens": msg.usage.output_tokens,
+            }
+        acc = sum(v["correct"] for v in results[key].values()) / len(qids)
+        toks = sum(v["input_tokens"] for v in results[key].values())
+        print(f"{key:<22} accuracy {acc:6.1%}  input tokens {toks:,}  "
+              f"per correct answer {toks/max(1,acc*len(qids)):,.0f}", flush=True)
+
+    summary = []
+    for key, rows in results.items():
+        acc = [float(v["correct"]) for v in rows.values()]
+        m, lo, hi = bootstrap_ci(acc)
+        toks = sum(v["input_tokens"] for v in rows.values())
+        summary.append({"arm": key, "accuracy": m, "accuracy_ci": [lo, hi],
+                        "input_tokens": toks,
+                        "tokens_per_correct": toks / max(1, sum(acc))})
+    pairs = []
+    keys = list(results)
+    for i, a in enumerate(keys):
+        for b in keys[i + 1:]:
+            va = [results[a][q]["correct"] for q in qids]
+            vb = [results[b][q]["correct"] for q in qids]
+            n01, n10, p = mcnemar(va, vb)
+            pairs.append({"a": a, "b": b, "a_only": n01, "b_only": n10, "p": p})
+
+    out.write_text(json.dumps({"model": MODEL, "budget": BUDGET,
+                               "summary": summary, "pairwise": pairs,
+                               "per_query": results}, indent=2))
+    print(f"wrote {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stage1", type=Path, default=ROOT / "results" / "stage1.json")
+    ap.add_argument("--report", type=Path, default=ROOT / "results" / "stage1_report.json")
+    ap.add_argument("--out", type=Path, default=ROOT / "results" / "stage2_answers.json")
+    ap.add_argument("--limit", type=int, default=150)
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    raise SystemExit(main(a.stage1, a.report, a.out, a.limit, a.dry_run))
