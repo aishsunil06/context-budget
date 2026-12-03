@@ -12,6 +12,10 @@ the one that costs money, so it is kept small and deliberately shaped:
 * Only a handful of arms from stage 1 are run, chosen to span the range rather
   than to flatter it, and each arm sees an identical token budget.
 * Arms are compared with a paired exact McNemar test over the same claims.
+
+The model is an instrument here, not a variable: it is held fixed across arms
+so that the only thing differing between them is the context they were given.
+Any competent instruction-following model serves. Pass --model to change it.
 """
 from __future__ import annotations
 
@@ -28,7 +32,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from context_budget import corpus  # noqa: E402
 from context_budget.metrics import bootstrap_ci, mcnemar  # noqa: E402
 
-MODEL = "claude-haiku-5-5"
+DEFAULT_MODEL = "gpt-5.4-mini"
 BUDGET = 2048
 LABELS = ["SUPPORT", "CONTRADICT", "NOT_ENOUGH_INFO"]
 
@@ -42,6 +46,8 @@ SYSTEM = (
 
 SCHEMA = {
     "type": "json_schema",
+    "name": "verdict",
+    "strict": True,
     "schema": {
         "type": "object",
         "properties": {
@@ -83,17 +89,38 @@ def assemble(chunks, chunk_text, budget):
 
 
 def pick_arms(report) -> list[tuple[int, str, bool]]:
-    """Span the measured range: best, worst, and the rerank contrast."""
-    rows = sorted(report["fixed_k"], key=lambda r: -r["recall@5"])
-    chosen = [rows[0], rows[-1]]
-    mid = [r for r in rows if r["width"] == 256]
-    for r in mid:
-        if len(chosen) < 6 and r not in chosen:
-            chosen.append(r)
-    return [(r["width"], r["mode"], r["rerank"]) for r in chosen[:6]]
+    """Six arms chosen to carry stage 1's two findings into answer accuracy.
+
+    Stage 1 found (a) that narrow chunking leads by several points once the
+    comparison is budget-normalised, and (b) that reranking is significant on
+    single-mode retrieval and not measurable on hybrid. An arm set that does not
+    vary width, or that varies rerank only off hybrid, cannot test either. So
+    the arms are picked from the fixed-budget table at this stage's own budget:
+
+    * the best and worst arms at that budget, which bound the range;
+    * hybrid at all three widths with rerank off, the width contrast at matched
+      mode -- this is the one that decides whether finding (a) survives;
+    * hybrid at 256 with rerank on, paired against its off twin, which is where
+      stage 1 measured the reranker buying nothing.
+    """
+    rows = [r for r in report["fixed_budget"] if r["budget"] == BUDGET]
+    rows.sort(key=lambda r: -r["recall"])
+    key = lambda r: (r["width"], r["mode"], r["rerank"])  # noqa: E731
+
+    chosen = [key(rows[0]), key(rows[-1])]
+    for width in (128, 256, 512):
+        chosen.append((width, "hybrid", False))
+    chosen.append((256, "hybrid", True))
+
+    out = []
+    for arm in chosen:                      # dedupe, keep order
+        if arm not in out:
+            out.append(arm)
+    return out
 
 
-def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool):
+def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool,
+         model: str):
     payload = json.loads(stage1.read_text())
     report = json.loads(report_path.read_text())
     gold = gold_labels()
@@ -111,10 +138,14 @@ def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool):
         print(f"   width {w:>4}  {m:<7} rerank {'on' if rr else 'off'}")
     if dry_run:
         print(f"\ndry run: nothing sent. Estimated input "
-              f"~{len(arms)*len(qids)*(BUDGET+200)/1e6:.2f}M tokens on {MODEL}.")
+              f"~{len(arms)*len(qids)*(BUDGET+200)/1e6:.2f}M tokens on {model}.")
         return 0
 
-    from anthropic import Anthropic
+    if not os.environ.get("OPENAI_API_KEY"):
+        print("OPENAI_API_KEY is not set; nothing was sent.", file=sys.stderr)
+        return 2
+
+    from openai import OpenAI
 
     # Chunk text is rebuilt rather than stored: stage 1 keeps ids and token
     # counts only, so the artifact stays small enough to commit.
@@ -125,7 +156,7 @@ def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool):
         text_by_width[width] = {c.chunk_id: c.text
                                 for c in chunking.build_index_units(docs, width)}
 
-    client = Anthropic()
+    client = OpenAI()
     results = defaultdict(dict)
     for width, mode, rerank in arms:
         key = f"{width}/{mode}/{'rr' if rerank else 'base'}"
@@ -135,14 +166,15 @@ def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool):
             passages, used = assemble(row["rerank_on" if rerank else "rerank_off"],
                                       chunk_text, BUDGET)
             body = "\n\n".join(f"[{i+1}] {t}" for i, (_c, t) in enumerate(passages))
-            msg = client.messages.create(
-                model=MODEL, max_tokens=256,
-                system=SYSTEM,
-                output_config={"format": SCHEMA, "effort": "low"},
-                messages=[{"role": "user",
-                           "content": f"Passages:\n{body}\n\nClaim: {queries[qid].text}"}],
+            msg = client.responses.create(
+                model=model,
+                instructions=SYSTEM,
+                input=f"Passages:\n{body}\n\nClaim: {queries[qid].text}",
+                max_output_tokens=2048,
+                reasoning={"effort": "low"},
+                text={"format": SCHEMA},
             )
-            parsed = json.loads("".join(b.text for b in msg.content if b.type == "text"))
+            parsed = json.loads(msg.output_text)
             results[key][qid] = {
                 "predicted": parsed["label"], "gold": gold[qid],
                 "correct": parsed["label"] == gold[qid],
@@ -172,7 +204,7 @@ def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool):
             n01, n10, p = mcnemar(va, vb)
             pairs.append({"a": a, "b": b, "a_only": n01, "b_only": n10, "p": p})
 
-    out.write_text(json.dumps({"model": MODEL, "budget": BUDGET,
+    out.write_text(json.dumps({"model": model, "budget": BUDGET,
                                "summary": summary, "pairwise": pairs,
                                "per_query": results}, indent=2))
     print(f"wrote {out}")
@@ -186,5 +218,7 @@ if __name__ == "__main__":
     ap.add_argument("--out", type=Path, default=ROOT / "results" / "stage2_answers.json")
     ap.add_argument("--limit", type=int, default=150)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--model", default=os.environ.get("OPENAI_MODEL", DEFAULT_MODEL),
+                    help=f"grading model (default {DEFAULT_MODEL}, or $OPENAI_MODEL)")
     a = ap.parse_args()
-    raise SystemExit(main(a.stage1, a.report, a.out, a.limit, a.dry_run))
+    raise SystemExit(main(a.stage1, a.report, a.out, a.limit, a.dry_run, a.model))

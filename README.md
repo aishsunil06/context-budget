@@ -194,9 +194,15 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python scripts/stage3_cache.py
 ```
 
-Stage 2 needs Claude credentials — `ant auth login`, or set `ANTHROPIC_API_KEY`.
-Run `scripts/stage2_answers.py --dry-run` first: it prints the call count and
-the token estimate without sending anything.
+Stage 2 is the only stage that costs money. Set `OPENAI_API_KEY`, and pass
+`--model` (or set `OPENAI_MODEL`) to choose the grading model. Run
+`scripts/stage2_answers.py --dry-run` first: it prints the call count and the
+token estimate without sending anything.
+
+The grading model is an instrument, not a variable — it is held fixed across
+arms so the only difference between them is the context each was given. Which
+model it is does not affect what stage 2 measures, provided it is the same one
+throughout.
 
 Download the corpus into `data/` before the first run:
 

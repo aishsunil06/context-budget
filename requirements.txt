@@ -5,7 +5,7 @@ torch>=2.2
 transformers>=4.40
 
 # Stage 2 (answer accuracy) only.
-anthropic>=1.0
+openai>=2.0
 
 # Tests.
 pytest>=8.0
