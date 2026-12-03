@@ -24,6 +24,7 @@ import json
 import os
 import sys
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +60,11 @@ SCHEMA = {
         "additionalProperties": False,
     },
 }
+
+
+def arm_key(arm) -> str:
+    width, mode, rerank = arm
+    return f"{width}/{mode}/{'rr' if rerank else 'base'}"
 
 
 def gold_labels() -> dict[str, str]:
@@ -120,7 +126,7 @@ def pick_arms(report) -> list[tuple[int, str, bool]]:
 
 
 def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool,
-         model: str):
+         model: str, workers: int):
     payload = json.loads(stage1.read_text())
     report = json.loads(report_path.read_text())
     gold = gold_labels()
@@ -156,36 +162,65 @@ def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool,
         text_by_width[width] = {c.chunk_id: c.text
                                 for c in chunking.build_index_units(docs, width)}
 
-    client = OpenAI()
+    # The calls are independent, so they go out concurrently. Ordering is not
+    # a concern: every result is written under its own (arm, query) key.
+    client = OpenAI(max_retries=5)
+
+    def grade(arm, qid):
+        width, mode, rerank = arm
+        row = by_cell[(width, mode)][qid]
+        passages, used = assemble(row["rerank_on" if rerank else "rerank_off"],
+                                  text_by_width[width], BUDGET)
+        body = "\n\n".join(f"[{i+1}] {t}" for i, (_c, t) in enumerate(passages))
+        msg = client.responses.create(
+            model=model,
+            instructions=SYSTEM,
+            input=f"Passages:\n{body}\n\nClaim: {queries[qid].text}",
+            max_output_tokens=2048,
+            reasoning={"effort": "low"},
+            text={"format": SCHEMA},
+        )
+        parsed = json.loads(msg.output_text)
+        return {
+            "predicted": parsed["label"], "gold": gold[qid],
+            "correct": parsed["label"] == gold[qid],
+            "context_tokens": used,
+            "input_tokens": msg.usage.input_tokens,
+            "output_tokens": msg.usage.output_tokens,
+        }
+
+    tasks = [(arm, qid) for arm in arms for qid in qids]
     results = defaultdict(dict)
-    for width, mode, rerank in arms:
-        key = f"{width}/{mode}/{'rr' if rerank else 'base'}"
-        chunk_text = text_by_width[width]
-        for qid in qids:
-            row = by_cell[(width, mode)][qid]
-            passages, used = assemble(row["rerank_on" if rerank else "rerank_off"],
-                                      chunk_text, BUDGET)
-            body = "\n\n".join(f"[{i+1}] {t}" for i, (_c, t) in enumerate(passages))
-            msg = client.responses.create(
-                model=model,
-                instructions=SYSTEM,
-                input=f"Passages:\n{body}\n\nClaim: {queries[qid].text}",
-                max_output_tokens=2048,
-                reasoning={"effort": "low"},
-                text={"format": SCHEMA},
-            )
-            parsed = json.loads(msg.output_text)
-            results[key][qid] = {
-                "predicted": parsed["label"], "gold": gold[qid],
-                "correct": parsed["label"] == gold[qid],
-                "context_tokens": used,
-                "input_tokens": msg.usage.input_tokens,
-                "output_tokens": msg.usage.output_tokens,
-            }
-        acc = sum(v["correct"] for v in results[key].values()) / len(qids)
-        toks = sum(v["input_tokens"] for v in results[key].values())
-        print(f"{key:<22} accuracy {acc:6.1%}  input tokens {toks:,}  "
-              f"per correct answer {toks/max(1,acc*len(qids)):,.0f}", flush=True)
+    failures = []
+    done = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(grade, arm, qid): (arm, qid) for arm, qid in tasks}
+        for fut in as_completed(futures):
+            arm, qid = futures[fut]
+            done += 1
+            try:
+                results[arm_key(arm)][qid] = fut.result()
+            except Exception as exc:                      # noqa: BLE001
+                failures.append({"arm": arm_key(arm), "query_id": qid,
+                                 "error": f"{type(exc).__name__}: {exc}"})
+            if done % 50 == 0 or done == len(tasks):
+                print(f"  {done}/{len(tasks)} calls, {len(failures)} failed",
+                      flush=True)
+
+    if failures:
+        print(f"\n{len(failures)} calls failed and are excluded from every "
+              f"number below; see 'failures' in the output file.", file=sys.stderr)
+
+    for arm in arms:
+        key = arm_key(arm)
+        rows = results[key]
+        if not rows:
+            continue
+        acc = sum(v["correct"] for v in rows.values()) / len(rows)
+        toks = sum(v["input_tokens"] for v in rows.values())
+        print(f"{key:<22} n {len(rows):>3}  accuracy {acc:6.1%}  "
+              f"input tokens {toks:,}  per correct answer "
+              f"{toks/max(1, acc*len(rows)):,.0f}", flush=True)
 
     summary = []
     for key, rows in results.items():
@@ -199,12 +234,16 @@ def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool,
     keys = list(results)
     for i, a in enumerate(keys):
         for b in keys[i + 1:]:
-            va = [results[a][q]["correct"] for q in qids]
-            vb = [results[b][q]["correct"] for q in qids]
+            both = [q for q in qids if q in results[a] and q in results[b]]
+            va = [results[a][q]["correct"] for q in both]
+            vb = [results[b][q]["correct"] for q in both]
             n01, n10, p = mcnemar(va, vb)
-            pairs.append({"a": a, "b": b, "a_only": n01, "b_only": n10, "p": p})
+            pairs.append({"a": a, "b": b, "n_paired": len(both),
+                          "a_only": n01, "b_only": n10, "p": p})
 
     out.write_text(json.dumps({"model": model, "budget": BUDGET,
+                               "requested_per_arm": len(qids),
+                               "failures": failures,
                                "summary": summary, "pairwise": pairs,
                                "per_query": results}, indent=2))
     print(f"wrote {out}")
@@ -220,5 +259,8 @@ if __name__ == "__main__":
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--model", default=os.environ.get("OPENAI_MODEL", DEFAULT_MODEL),
                     help=f"grading model (default {DEFAULT_MODEL}, or $OPENAI_MODEL)")
+    ap.add_argument("--workers", type=int, default=8,
+                    help="concurrent requests (default 8)")
     a = ap.parse_args()
-    raise SystemExit(main(a.stage1, a.report, a.out, a.limit, a.dry_run, a.model))
+    raise SystemExit(main(a.stage1, a.report, a.out, a.limit, a.dry_run, a.model,
+                          a.workers))
