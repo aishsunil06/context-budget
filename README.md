@@ -60,6 +60,120 @@ evidence of the question it was stored for: when the two claims share no
 supporting document, the cache answered a different question, and that is
 counted as a false hit.
 
+## Results
+
+300 queries, 5,183 abstracts. Brackets are 95% percentile-bootstrap confidence
+intervals over queries; the interval is roughly +/- 5 points throughout, so only
+gaps wider than that are claimed as real.
+
+### 1. Ranking the arms at fixed k reverses the answer at fixed budget
+
+Compared the usual way -- recall@5, every arm handed the same number of chunks
+-- wide chunks look mildly better, and the spread is inside the noise:
+
+| width | best mode | recall@5 |
+|---|---|---|
+| 128 | hybrid + rerank | 0.761 [0.712, 0.804] |
+| 256 | hybrid + rerank | 0.775 [0.726, 0.819] |
+| 512 | hybrid | 0.771 [0.724, 0.816] |
+
+Give every arm the same number of *tokens* instead, which is the constraint a
+real system is under, and the ordering inverts:
+
+| budget | 128 best | 256 best | 512 best |
+|---|---|---|---|
+| 512 | **0.718** | 0.681 | 0.597 |
+| 1,024 | **0.808** | 0.768 | 0.744 |
+| 2,048 | **0.847** | 0.816 | 0.795 |
+| 4,096 | 0.851 (2,274 tokens spent) | 0.856 | 0.850 |
+
+At 1,024 tokens the narrowest chunking beats the widest by 6.4 points, and at
+512 tokens by 12 points -- both outside the interval. The mechanism is not
+subtle: at a 1,024-token budget width 128 fits 8.9 chunks and width 512 fits
+3.3, so the wide arm is paying for prose around the evidence. The advantage is
+real but it is bounded; by 4,096 tokens every arm has converged on ~0.85, and
+width 128 gets there having spent only 2,274 tokens, because it exhausts its
+20-candidate pool first. **Narrow chunking does not retrieve better. It wastes
+less, and that only matters while the budget is tight.**
+
+### 2. Reranking pays for itself on single-mode retrieval and not on hybrid
+
+Exact paired McNemar over the 300 queries, reranking on versus off, holding
+width and mode fixed:
+
+| width | mode | off-only wins | on-only wins | p |
+|---|---|---|---|---|
+| 128 | bm25 | 6 | 23 | **0.002** |
+| 256 | bm25 | 7 | 22 | **0.008** |
+| 256 | dense | 5 | 19 | **0.007** |
+| 128 | dense | 13 | 24 | 0.099 |
+| 256 | hybrid | 11 | 18 | 0.265 |
+| 128 | hybrid | 13 | 18 | 0.473 |
+| 512 | hybrid | 19 | 14 | 0.487 |
+| 512 | bm25 | 12 | 20 | 0.215 |
+| 512 | dense | 12 | 15 | 0.701 |
+
+The cross-encoder rescues lexical retrieval reliably. It does nothing
+measurable for hybrid retrieval at any width, and at width 512 it is pointed the
+wrong way -- 19 queries it broke against 14 it fixed, which is still only noise,
+but noise is the whole result. Reciprocal rank fusion appears to be buying the
+same correction the reranker does, for the price of a sort.
+
+The costs are not comparable. On two CPU cores, reranking ~10,300 query-chunk
+pairs took 799s at width 128, 1,275s at width 256 and 2,102s at width 512 --
+the dominant cost of the entire sweep. RRF is free. **If the pipeline already
+fuses lexical and dense retrieval, the reranker is the first thing to cut.**
+
+### 3. Semantic caching adds 2.7 points of hit rate over exact matching
+
+A 5,000-request stream drawn Zipf(1.1) from 681 real claims -- repeated traffic,
+not synthesized paraphrases:
+
+| cache | hit rate | false-hit rate | tokens saved |
+|---|---|---|---|
+| none | 0% | -- | 0% |
+| exact string match | 86.4% | 0.0% | 87.0% |
+| semantic @ 0.80 | 89.1% | 0.09% | 89.6% |
+| semantic @ 0.90 | 88.5% | 0.0% | 89.0% |
+| semantic @ 0.99 | 87.1% | 0.0% | 87.7% |
+
+Nearly all of the saving is already available from a dictionary lookup. The
+embedding model, run on every incoming request, adds 2.7 points. The threshold
+-- the parameter these systems are usually tuned on -- moves the hit rate by 2.0
+points across its entire plausible range, and false hits never become the
+problem they are warned about: 4 in 5,000 requests at the loosest setting,
+0 at 0.85 and above.
+
+This is a property of the traffic, and it is the honest caveat on the finding.
+Zipfian repetition of a fixed question set is mostly *identical* repeats, which
+exact matching already catches; a stream where users ask the same thing in
+different words would favour the semantic arm far more. What the measurement
+rules out is the assumption that semantic caching is the default and exact
+matching the naive baseline. **On repeated traffic, exact matching captures 97%
+of the available saving for none of the cost.**
+
+### Truncation control
+
+`all-MiniLM-L6-v2` at its shipped `max_seq_length` of 256 would have silently
+truncated every width-512 chunk, and the width arm would have measured
+truncation. With the limit raised to the backbone's 512, the encoder reads
+100.0% of the mean chunk at all three widths (mean chunk length 115, 206 and
+317 tokens). The width comparison above is a comparison of chunking.
+
+### What is not measured
+
+- **Stage 2 did not run.** Every number here is retrieval quality against human
+  relevance judgments. Whether a thinner context still yields the right
+  *answer* is a separate question, and the claim that it does is not made.
+- **One corpus, one domain.** Scientific abstracts are short and dense. The
+  budget effect in finding 1 should weaken on corpora where the evidence is
+  spread across long documents.
+- **300 queries** is enough to separate 6-point gaps and not enough to separate
+  2-point ones. Several arms above are reported as ties for that reason.
+- **The candidate pool is capped at 20 chunks**, which is why the 4,096-token
+  row converges: the narrow arm runs out of candidates before it runs out of
+  budget. The large-budget regime is under-measured.
+
 ## Layout
 
 ```
