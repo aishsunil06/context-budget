@@ -33,8 +33,8 @@ CANDIDATES = 20   # depth handed to the reranker. The union across the three
 KEEP = 20         # ranked chunks stored per query
 
 
-def run(out_path: Path, widths, modes, limit=None, max_docs=None):
-    docs, queries, qrels = corpus.load_split("test")
+def run(out_path: Path, widths, modes, limit=None, max_docs=None, split="test"):
+    docs, queries, qrels = corpus.load_split(split)
     if max_docs:
         keep = set(list(docs)[:max_docs]) | {d for q in queries for d in qrels[q.query_id]}
         docs = {k: v for k, v in docs.items() if k in keep}
@@ -99,7 +99,8 @@ def run(out_path: Path, widths, modes, limit=None, max_docs=None):
     out_path.write_text(json.dumps(
         {"truncation": truncation, "encoder": {"model": encoder.ENCODER,
          "max_tokens": encoder.MAX_TOKENS, "trained_tokens": encoder.TRAINED_TOKENS},
-         "candidates": CANDIDATES, "rows": results}))
+         "candidates": CANDIDATES, "split": split, "queries": len(queries),
+         "rows": results}))
     print(f"wrote {len(results)} rows -> {out_path}")
 
 
@@ -110,5 +111,6 @@ if __name__ == "__main__":
     ap.add_argument("--modes", nargs="*", default=MODES)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--max-docs", type=int, default=None)
+    ap.add_argument("--split", default="test", choices=["test", "train", "all"])
     a = ap.parse_args()
-    run(a.out, a.widths, a.modes, a.limit, a.max_docs)
+    run(a.out, a.widths, a.modes, a.limit, a.max_docs, a.split)

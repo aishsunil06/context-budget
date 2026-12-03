@@ -27,6 +27,48 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from context_budget import corpus  # noqa: E402
+from context_budget.metrics import bootstrap_ci, mcnemar  # noqa: E402
+
+
+def control_report(s2, control_path: Path) -> None:
+    """What the retrieval pipeline adds over asking the model from memory.
+
+    The control is only interpretable on claims SciFact rules decidable. Its
+    prompt pushes the model to commit rather than abstain, so on gold
+    NOT_ENOUGH_INFO claims it is wrong close to by construction, and its
+    all-claims accuracy is not a number worth reading.
+    """
+    if not control_path.exists():
+        return
+    ctl = json.loads(control_path.read_text())["per_query"]["no-context"]
+    per_query = s2["per_query"]
+    shared = [q for q in next(iter(per_query.values())) if q in ctl]
+    dec = [q for q in shared if ctl[q]["gold"] != "NOT_ENOUGH_INFO"]
+
+    corpus_dec = [v for v in ctl.values() if v["gold"] != "NOT_ENOUGH_INFO"]
+    acc = sum(v["correct"] for v in corpus_dec) / len(corpus_dec)
+    counts: dict[str, int] = {}
+    for v in corpus_dec:
+        counts[v["gold"]] = counts.get(v["gold"], 0) + 1
+    print(f"\nprior knowledge alone, all {len(corpus_dec)} decidable claims "
+          f"in the corpus: {acc:.1%}")
+    print(f"always guessing the majority label would score "
+          f"{max(counts.values())/len(corpus_dec):.1%}")
+
+    print(f"\non the {len(dec)} decidable claims the arms also ran:")
+    a = [float(ctl[q]["correct"]) for q in dec]
+    m, lo, hi = bootstrap_ci(a)
+    print(f"  {'no passages at all':<24} {m:.1%} [{lo:.1%}, {hi:.1%}]")
+    best, best_acc = None, -1.0
+    for arm, rows in per_query.items():
+        b = [float(rows[q]["correct"]) for q in dec]
+        m, lo, hi = bootstrap_ci(b)
+        print(f"  {arm:<24} {m:.1%} [{lo:.1%}, {hi:.1%}]")
+        if m > best_acc:
+            best, best_acc = arm, m
+    n01, n10, p = mcnemar(a, [float(per_query[best][q]["correct"]) for q in dec])
+    print(f"\nbest arm ({best}) against no passages at all: it rescued {n10} "
+          f"claims and broke {n01}, p = {p:.3f}")
 
 
 def assembled_docs(row, key, budget) -> set[str]:
@@ -104,5 +146,9 @@ if __name__ == "__main__":
     ap.add_argument("--stage2", type=Path,
                     default=ROOT / "results" / "stage2_answers.json")
     ap.add_argument("--budget", type=int, default=2048)
+    ap.add_argument("--control", type=Path,
+                    default=ROOT / "results" / "stage2_control.json")
     a = ap.parse_args()
-    raise SystemExit(main(a.stage1, a.stage2, a.budget))
+    rc = main(a.stage1, a.stage2, a.budget)
+    control_report(json.loads(a.stage2.read_text()), a.control)
+    raise SystemExit(rc)

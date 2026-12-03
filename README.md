@@ -54,6 +54,13 @@ from the other two — so the cross-encoder runs over the union and the arms rea
 from a shared table. On a two-core CPU this is the difference between hours and
 minutes.
 
+**The answer stage carries a no-context control.** An arm comparison cannot
+tell "retrieval does not matter" from "the model did not need it". Grading
+every claim with no passages at all, under a prompt that asks what the model
+already knows, separates the two -- and on this corpus it is what showed the
+answer stage could not do its job. It costs about a tenth of the measurement
+it validates and belongs before it, not after.
+
 **A cache hit is only a saving if the answer is right.** Semantic caching is
 usually reported as a hit rate. Here each hit is also checked against the gold
 evidence of the question it was stored for: when the two claims share no
@@ -152,62 +159,67 @@ rules out is the assumption that semantic caching is the default and exact
 matching the naive baseline. **On repeated traffic, exact matching captures 97%
 of the available saving for none of the cost.**
 
-### 4. The answer stage could not resolve what retrieval buys, and the reason is measurable
+### 4. On this corpus the model already knows the answers, so the answer stage cannot measure retrieval
 
-Six arms from the fixed-budget table, 150 claims each, 900 calls, all graded
+Six arms from the fixed-budget table, 150 claims each, 900 calls, graded
 against SciFact's own verdicts at a 2,048-token context budget:
 
-| arm | accuracy | 95% CI | input tokens per correct answer |
-|---|---|---|---|
-| 512 hybrid | 0.827 | [0.760, 0.887] | 2,523 |
-| 256 hybrid + rerank | 0.827 | [0.760, 0.880] | 2,553 |
-| 128 hybrid | 0.820 | [0.760, 0.873] | 2,601 |
-| 256 hybrid | 0.813 | [0.747, 0.873] | 2,589 |
-| 512 bm25 | 0.807 | [0.740, 0.867] | 2,561 |
-| 128 dense + rerank | 0.800 | [0.733, 0.860] | 2,669 |
+| arm | accuracy | 95% CI |
+|---|---|---|
+| 512 hybrid | 0.827 | [0.760, 0.887] |
+| 256 hybrid + rerank | 0.827 | [0.760, 0.880] |
+| 128 hybrid | 0.820 | [0.760, 0.873] |
+| 256 hybrid | 0.813 | [0.747, 0.873] |
+| 512 bm25 | 0.807 | [0.740, 0.867] |
+| 128 dense + rerank | 0.800 | [0.733, 0.860] |
 
-All fifteen pairwise McNemar tests return p >= 0.39. The arms span 12.3 points
-of budget-normalised recall and 2.7 points of answer accuracy, none of it
-significant.
+All fifteen pairwise McNemar tests return p >= 0.39, across arms separated by
+12.3 points of budget-normalised recall. A null like that has two explanations
+that look identical in the table -- retrieval genuinely does not reach the
+answer, or the instrument is flat -- so the question was put to a control:
+**grade all 1,109 claims with no passages at all, asking the model only what it
+already knows.**
 
-The tempting read is that retrieval quality does not reach the answer. That
-read is not available, because the same table is what a flat instrument
-produces, and `scripts/analyze_stage2.py` separates the two by splitting each
-arm's claims on whether the assembled context actually held a gold document:
-
-| | accuracy |
+| on the 693 claims SciFact rules decidable | accuracy |
 |---|---|
-| gold evidence in context | 83.4% |
-| no gold evidence in context | 71.0% |
-| majority-class baseline | 40.7% |
+| the model from memory, no passages whatever | **85.4%** |
+| always guessing the majority label | 65.8% |
 
-**The model answers 71% of these claims correctly having never been shown the
-evidence.** Scientific claims drawn from abstracts are partly answerable from
-what a model already knows, and the non-gold passages retrieved alongside are
-topically adjacent enough to carry some of the rest. So the evidence is worth
-12.4 points, the arms differ in how often they deliver it by 11.3 points, and
-the largest accuracy gap this design can produce is their product: **1.4
-points.** At the observed 9.2% discordance between arms, resolving 1.4 points
-at 80% power needs about 3,700 claims. SciFact's test split has 300.
+On the 89 decidable claims the arms also saw, the entire pipeline -- 18,944
+chunks, hybrid fusion, a cross-encoder reranker, 2,048 tokens of context --
+scores 85.4% against **82.0% for handing the model nothing at all.** Head to
+head, the best arm rescued 12 claims and broke 9 (p = 0.664). One arm,
+128 dense + rerank, finishes *below* the no-passage baseline.
 
-So stage 2 is a power failure, and naming it that is the finding. The
-experiment was arithmetically incapable of answering its own question, by a
-factor of roughly 25, and nothing about the result table says so on its face --
-it took the gold-in-context split to show it. Two things do survive:
+So the answer stage was never measuring retrieval. It was measuring what the
+model brought with it. SciFact's claims are drawn from the abstracts of
+published papers, and a current model has read that literature; the retrieved
+passages are mostly re-confirming a verdict already available from memory.
 
-- **Finding 1's 12-point recall gap is worth at most ~1.4 points of answer
-  accuracy on this corpus.** The ceiling is established even though the value
-  below it is not. Buying better retrieval for answer quality has less headroom
-  here than the recall numbers imply.
-- **A retrieval benchmark is not an answer benchmark.** Recall@k treats every
-  gold document as necessary. The answer task shows most of them are not, on
-  this corpus -- which is exactly why the two metrics diverge, and why reporting
-  the retrieval number alone would have overstated what the pipeline buys.
+**This is not a sample-size problem and more claims will not fix it.** The
+headroom between 82.0% and 100% is what retrieval could in principle win, and
+only ~101 claims in the entire 1,109 are ones where the model commits to an
+answer from memory and gets it wrong -- the only claims where evidence has to
+do the work. Resolving the effect needs around 250. The corpus does not contain
+them.
 
-What this would need to be run properly: a corpus whose questions a model
-cannot answer unaided, so that the no-evidence baseline sits near chance and
-the full 12 points of recall difference has somewhere to go. That is a
-different corpus, not a bigger budget.
+What this costs the study is stage 2 and nothing else. Stages 1 and 3 are
+scored against human judgments and a replay, with no model in the loop, so
+findings 1 to 3 stand. What survives from stage 2 is a caution worth more than
+the measurement it displaced:
+
+**A RAG pipeline benchmarked on SciFact is substantially benchmarking recall of
+the training corpus.** Answer-accuracy numbers on this dataset -- and plausibly
+on other BEIR sets built from published literature -- are inflated by prior
+knowledge, and a no-context control is the cheapest way to find out by how
+much. It cost 1,109 calls and roughly 0.2M tokens here, against 2M for the
+measurement it invalidated. Running the control first would have been the
+better order.
+
+The fix is a corpus whose questions a model cannot answer unaided -- private
+documents, post-cutoff material, or synthetic facts -- not a bigger budget and
+not more claims. That is the next version of this study, and it is a different
+corpus rather than a parameter change.
 
 ### Truncation control
 
@@ -219,8 +231,9 @@ truncation. With the limit raised to the backbone's 512, the encoder reads
 
 ### What is not measured
 
-- **Whether better retrieval produces better answers.** Stage 2 ran and could
-  not resolve it; see finding 4. The ceiling is measured, the value is not.
+- **Whether better retrieval produces better answers.** Stage 2 ran and found
+  the corpus unable to answer the question; see finding 4. The measurement
+  needs a corpus the model cannot answer from memory.
 - **One corpus, one domain.** Scientific abstracts are short and dense. The
   budget effect in finding 1 should weaken on corpora where the evidence is
   spread across long documents.
@@ -237,7 +250,7 @@ src/context_budget/    corpus, chunking, retrieval, reranking, metrics, caching
 scripts/stage1_retrieval.py    the factorial sweep
 scripts/analyze_stage1.py      fixed-k and fixed-budget reports
 scripts/stage2_answers.py      answer accuracy (needs credentials)
-scripts/analyze_stage2.py      the power diagnostic behind finding 4
+scripts/analyze_stage2.py      the gold-split and no-context diagnostics
 scripts/stage3_cache.py        the cache replay
 tests/                         unit tests for the measurement code
 ```
@@ -249,6 +262,7 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python scripts/stage1_retrieval.py
 .venv/bin/python scripts/analyze_stage1.py
 .venv/bin/python scripts/stage3_cache.py
+.venv/bin/python scripts/stage2_answers.py --control --split all  # run first
 .venv/bin/python scripts/stage2_answers.py   # needs credentials
 .venv/bin/python scripts/analyze_stage2.py
 ```

@@ -52,13 +52,24 @@ def load_queries(path: Path | None = None) -> dict[str, Query]:
     return out
 
 
+SPLITS = ("test", "train")
+
+
 def load_qrels(split: str = "test") -> dict[str, set[str]]:
-    """query_id -> the set of doc_ids a human marked relevant."""
+    """query_id -> the set of doc_ids a human marked relevant.
+
+    `split="all"` merges every split. Nothing here is trained on, so the train
+    split is not training data in any sense that could leak: retrieval is BM25
+    plus a frozen pretrained encoder, and the grader is a frozen model. It is
+    simply 809 more claims carrying the same human judgments.
+    """
+    names = SPLITS if split == "all" else (split,)
     rel: dict[str, set[str]] = {}
-    with (DATA / "qrels" / f"{split}.tsv").open() as fh:
-        for row in csv.DictReader(fh, delimiter="\t"):
-            if int(row["score"]) > 0:
-                rel.setdefault(row["query-id"], set()).add(row["corpus-id"])
+    for name in names:
+        with (DATA / "qrels" / f"{name}.tsv").open() as fh:
+            for row in csv.DictReader(fh, delimiter="\t"):
+                if int(row["score"]) > 0:
+                    rel.setdefault(row["query-id"], set()).add(row["corpus-id"])
     return rel
 
 

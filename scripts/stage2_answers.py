@@ -62,7 +62,26 @@ SCHEMA = {
 }
 
 
+CONTROL_ARM = ("none", "none", False)
+
+# The arms' system prompt forbids outside knowledge, which is right for them
+# and useless for the control: with no passages, a model that obeys it answers
+# NOT_ENOUGH_INFO every time and the control measures instruction-following
+# rather than difficulty. The control therefore asks the opposite question --
+# what does the model already know? -- so that "the retrieval had nothing to
+# add here" and "the model could not have known this" are separable.
+CONTROL_SYSTEM = (
+    "You decide whether a scientific claim is true, using only what you "
+    "already know. No passages are provided.\n"
+    "Answer SUPPORT if the claim is true, CONTRADICT if it is false, and "
+    "NOT_ENOUGH_INFO only if you genuinely cannot tell.\n"
+    "Commit to SUPPORT or CONTRADICT whenever you have a view."
+)
+
+
 def arm_key(arm) -> str:
+    if arm == CONTROL_ARM:
+        return "no-context"
     width, mode, rerank = arm
     return f"{width}/{mode}/{'rr' if rerank else 'base'}"
 
@@ -94,7 +113,7 @@ def assemble(chunks, chunk_text, budget):
     return passages, used
 
 
-def pick_arms(report) -> list[tuple[int, str, bool]]:
+def pick_arms(report, budget: int = BUDGET) -> list[tuple[int, str, bool]]:
     """Six arms chosen to carry stage 1's two findings into answer accuracy.
 
     Stage 1 found (a) that narrow chunking leads by several points once the
@@ -109,7 +128,7 @@ def pick_arms(report) -> list[tuple[int, str, bool]]:
     * hybrid at 256 with rerank on, paired against its off twin, which is where
       stage 1 measured the reranker buying nothing.
     """
-    rows = [r for r in report["fixed_budget"] if r["budget"] == BUDGET]
+    rows = [r for r in report["fixed_budget"] if r["budget"] == budget]
     rows.sort(key=lambda r: -r["recall"])
     key = lambda r: (r["width"], r["mode"], r["rerank"])  # noqa: E731
 
@@ -126,7 +145,8 @@ def pick_arms(report) -> list[tuple[int, str, bool]]:
 
 
 def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool,
-         model: str, workers: int):
+         model: str, workers: int, split: str = "test", budget: int = BUDGET,
+         control: bool = False, only: Path | None = None):
     payload = json.loads(stage1.read_text())
     report = json.loads(report_path.read_text())
     gold = gold_labels()
@@ -135,16 +155,29 @@ def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool,
     for r in payload["rows"]:
         by_cell[(r["width"], r["mode"])][r["query_id"]] = r
 
-    arms = pick_arms(report)
-    queries = {q.query_id: q for q in corpus.load_split("test")[1]}
-    qids = [q for q in sorted(queries, key=int) if q in gold][:limit]
-    print(f"{len(arms)} arms x {len(qids)} claims = {len(arms)*len(qids)} calls "
-          f"at a {BUDGET}-token context budget")
-    for w, m, rr in arms:
-        print(f"   width {w:>4}  {m:<7} rerank {'on' if rr else 'off'}")
+    queries = {q.query_id: q for q in corpus.load_split(split)[1]}
+    qids = [q for q in sorted(queries, key=int) if q in gold]
+    if only:
+        keep = set(json.loads(only.read_text()))
+        qids = [q for q in qids if q in keep]
+    qids = qids[:limit] if limit else qids
+
+    # The control is the no-evidence baseline. It grades each claim with no
+    # passages at all, which is what makes a claim's difficulty measurable
+    # independently of any retrieval arm -- and so what lets a later run be
+    # restricted to the claims where retrieval has anything to contribute.
+    arms = [CONTROL_ARM] if control else pick_arms(report, budget)
+    if control:
+        print(f"control: {len(qids)} claims graded with no passages")
+    else:
+        print(f"{len(arms)} arms x {len(qids)} claims = {len(arms)*len(qids)} "
+              f"calls at a {budget}-token context budget")
+        for w, m, rr in arms:
+            print(f"   width {w:>4}  {m:<7} rerank {'on' if rr else 'off'}")
+    per_call = 200 if control else budget + 200
     if dry_run:
         print(f"\ndry run: nothing sent. Estimated input "
-              f"~{len(arms)*len(qids)*(BUDGET+200)/1e6:.2f}M tokens on {model}.")
+              f"~{len(arms)*len(qids)*per_call/1e6:.2f}M tokens on {model}.")
         return 0
 
     if not os.environ.get("OPENAI_API_KEY"):
@@ -155,27 +188,35 @@ def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool,
 
     # Chunk text is rebuilt rather than stored: stage 1 keeps ids and token
     # counts only, so the artifact stays small enough to commit.
-    from context_budget import chunking
-    docs = corpus.load_docs()
     text_by_width = {}
-    for width in {w for w, _m, _rr in arms}:
-        text_by_width[width] = {c.chunk_id: c.text
-                                for c in chunking.build_index_units(docs, width)}
+    if not control:
+        from context_budget import chunking
+        docs = corpus.load_docs()
+        for width in {w for w, _m, _rr in arms}:
+            text_by_width[width] = {c.chunk_id: c.text
+                                    for c in chunking.build_index_units(docs, width)}
 
     # The calls are independent, so they go out concurrently. Ordering is not
     # a concern: every result is written under its own (arm, query) key.
     client = OpenAI(max_retries=5)
 
     def grade(arm, qid):
-        width, mode, rerank = arm
-        row = by_cell[(width, mode)][qid]
-        passages, used = assemble(row["rerank_on" if rerank else "rerank_off"],
-                                  text_by_width[width], BUDGET)
-        body = "\n\n".join(f"[{i+1}] {t}" for i, (_c, t) in enumerate(passages))
+        if arm == CONTROL_ARM:
+            used = 0
+            prompt = f"Claim: {queries[qid].text}"
+        else:
+            width, mode, rerank = arm
+            row = by_cell[(width, mode)][qid]
+            passages, used = assemble(
+                row["rerank_on" if rerank else "rerank_off"],
+                text_by_width[width], budget)
+            body = "\n\n".join(f"[{i+1}] {t}"
+                                for i, (_c, t) in enumerate(passages))
+            prompt = f"Passages:\n{body}\n\nClaim: {queries[qid].text}"
         msg = client.responses.create(
             model=model,
-            instructions=SYSTEM,
-            input=f"Passages:\n{body}\n\nClaim: {queries[qid].text}",
+            instructions=CONTROL_SYSTEM if arm == CONTROL_ARM else SYSTEM,
+            input=prompt,
             max_output_tokens=2048,
             reasoning={"effort": "low"},
             text={"format": SCHEMA},
@@ -241,7 +282,8 @@ def main(stage1: Path, report_path: Path, out: Path, limit: int, dry_run: bool,
             pairs.append({"a": a, "b": b, "n_paired": len(both),
                           "a_only": n01, "b_only": n10, "p": p})
 
-    out.write_text(json.dumps({"model": model, "budget": BUDGET,
+    out.write_text(json.dumps({"model": model, "budget": budget,
+                               "split": split, "control": control,
                                "requested_per_arm": len(qids),
                                "failures": failures,
                                "summary": summary, "pairwise": pairs,
@@ -255,12 +297,19 @@ if __name__ == "__main__":
     ap.add_argument("--stage1", type=Path, default=ROOT / "results" / "stage1.json")
     ap.add_argument("--report", type=Path, default=ROOT / "results" / "stage1_report.json")
     ap.add_argument("--out", type=Path, default=ROOT / "results" / "stage2_answers.json")
-    ap.add_argument("--limit", type=int, default=150)
+    ap.add_argument("--limit", type=int, default=None,
+                    help="cap claims per arm (default: every labelled claim)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--model", default=os.environ.get("OPENAI_MODEL", DEFAULT_MODEL),
                     help=f"grading model (default {DEFAULT_MODEL}, or $OPENAI_MODEL)")
     ap.add_argument("--workers", type=int, default=8,
                     help="concurrent requests (default 8)")
+    ap.add_argument("--split", default="test", choices=["test", "train", "all"])
+    ap.add_argument("--budget", type=int, default=BUDGET)
+    ap.add_argument("--control", action="store_true",
+                    help="grade every claim with no passages at all")
+    ap.add_argument("--only", type=Path, default=None,
+                    help="JSON list of query_ids to restrict the run to")
     a = ap.parse_args()
     raise SystemExit(main(a.stage1, a.report, a.out, a.limit, a.dry_run, a.model,
-                          a.workers))
+                          a.workers, a.split, a.budget, a.control, a.only))
