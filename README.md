@@ -152,6 +152,63 @@ rules out is the assumption that semantic caching is the default and exact
 matching the naive baseline. **On repeated traffic, exact matching captures 97%
 of the available saving for none of the cost.**
 
+### 4. The answer stage could not resolve what retrieval buys, and the reason is measurable
+
+Six arms from the fixed-budget table, 150 claims each, 900 calls, all graded
+against SciFact's own verdicts at a 2,048-token context budget:
+
+| arm | accuracy | 95% CI | input tokens per correct answer |
+|---|---|---|---|
+| 512 hybrid | 0.827 | [0.760, 0.887] | 2,523 |
+| 256 hybrid + rerank | 0.827 | [0.760, 0.880] | 2,553 |
+| 128 hybrid | 0.820 | [0.760, 0.873] | 2,601 |
+| 256 hybrid | 0.813 | [0.747, 0.873] | 2,589 |
+| 512 bm25 | 0.807 | [0.740, 0.867] | 2,561 |
+| 128 dense + rerank | 0.800 | [0.733, 0.860] | 2,669 |
+
+All fifteen pairwise McNemar tests return p >= 0.39. The arms span 12.3 points
+of budget-normalised recall and 2.7 points of answer accuracy, none of it
+significant.
+
+The tempting read is that retrieval quality does not reach the answer. That
+read is not available, because the same table is what a flat instrument
+produces, and `scripts/analyze_stage2.py` separates the two by splitting each
+arm's claims on whether the assembled context actually held a gold document:
+
+| | accuracy |
+|---|---|
+| gold evidence in context | 83.4% |
+| no gold evidence in context | 71.0% |
+| majority-class baseline | 40.7% |
+
+**The model answers 71% of these claims correctly having never been shown the
+evidence.** Scientific claims drawn from abstracts are partly answerable from
+what a model already knows, and the non-gold passages retrieved alongside are
+topically adjacent enough to carry some of the rest. So the evidence is worth
+12.4 points, the arms differ in how often they deliver it by 11.3 points, and
+the largest accuracy gap this design can produce is their product: **1.4
+points.** At the observed 9.2% discordance between arms, resolving 1.4 points
+at 80% power needs about 3,700 claims. SciFact's test split has 300.
+
+So stage 2 is a power failure, and naming it that is the finding. The
+experiment was arithmetically incapable of answering its own question, by a
+factor of roughly 25, and nothing about the result table says so on its face --
+it took the gold-in-context split to show it. Two things do survive:
+
+- **Finding 1's 12-point recall gap is worth at most ~1.4 points of answer
+  accuracy on this corpus.** The ceiling is established even though the value
+  below it is not. Buying better retrieval for answer quality has less headroom
+  here than the recall numbers imply.
+- **A retrieval benchmark is not an answer benchmark.** Recall@k treats every
+  gold document as necessary. The answer task shows most of them are not, on
+  this corpus -- which is exactly why the two metrics diverge, and why reporting
+  the retrieval number alone would have overstated what the pipeline buys.
+
+What this would need to be run properly: a corpus whose questions a model
+cannot answer unaided, so that the no-evidence baseline sits near chance and
+the full 12 points of recall difference has somewhere to go. That is a
+different corpus, not a bigger budget.
+
 ### Truncation control
 
 `all-MiniLM-L6-v2` at its shipped `max_seq_length` of 256 would have silently
@@ -162,9 +219,8 @@ truncation. With the limit raised to the backbone's 512, the encoder reads
 
 ### What is not measured
 
-- **Stage 2 did not run.** Every number here is retrieval quality against human
-  relevance judgments. Whether a thinner context still yields the right
-  *answer* is a separate question, and the claim that it does is not made.
+- **Whether better retrieval produces better answers.** Stage 2 ran and could
+  not resolve it; see finding 4. The ceiling is measured, the value is not.
 - **One corpus, one domain.** Scientific abstracts are short and dense. The
   budget effect in finding 1 should weaken on corpora where the evidence is
   spread across long documents.
@@ -181,6 +237,7 @@ src/context_budget/    corpus, chunking, retrieval, reranking, metrics, caching
 scripts/stage1_retrieval.py    the factorial sweep
 scripts/analyze_stage1.py      fixed-k and fixed-budget reports
 scripts/stage2_answers.py      answer accuracy (needs credentials)
+scripts/analyze_stage2.py      the power diagnostic behind finding 4
 scripts/stage3_cache.py        the cache replay
 tests/                         unit tests for the measurement code
 ```
@@ -192,6 +249,8 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python scripts/stage1_retrieval.py
 .venv/bin/python scripts/analyze_stage1.py
 .venv/bin/python scripts/stage3_cache.py
+.venv/bin/python scripts/stage2_answers.py   # needs credentials
+.venv/bin/python scripts/analyze_stage2.py
 ```
 
 Stage 2 is the only stage that costs money. Set `OPENAI_API_KEY`, and pass
